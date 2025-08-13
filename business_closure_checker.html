@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <title>사업자 폐업자 여부 일괄조회 (배치/재시도/지연 포함)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+</head>
+<body class="bg-gray-50 text-gray-800">
+  <div class="max-w-4xl mx-auto p-6">
+    <h1 class="text-2xl font-semibold mb-4">국세청 폐업자 여부 일괄조회</h1>
+
+    <div class="mb-4">
+      <label class="block">
+        <span class="block text-sm font-medium text-gray-700">엑셀 업로드 (.xlsx / .xls)</span>
+        <input id="fileInput" type="file" accept=".xlsx,.xls" class="mt-1 w-full p-2 rounded border border-gray-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 bg-white" />
+      </label>
+    </div>
+
+    <div class="grid gap-4 md:grid-cols-3 mb-4">
+      <label class="block">
+        <span class="block text-sm font-medium text-gray-700">배치 크기(최대 100)</span>
+        <input id="batchSize" type="number" min="1" max="100" value="100" class="mt-1 w-full p-2 rounded border border-gray-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+      </label>
+      <label class="block">
+        <span class="block text-sm font-medium text-gray-700">배치 간 지연(ms)</span>
+        <input id="batchDelay" type="number" min="0" value="1000" class="mt-1 w-full p-2 rounded border border-gray-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+      </label>
+      <label class="block">
+        <span class="block text-sm font-medium text-gray-700">최대 재시도</span>
+        <input id="maxRetries" type="number" min="0" value="3" class="mt-1 w-full p-2 rounded border border-gray-300 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500" />
+      </label>
+    </div>
+
+    <div class="flex gap-2 mb-4">
+      <button id="startBtn" class="px-4 py-2 rounded bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed">검사 시작</button>
+      <button id="downloadBtn" class="px-4 py-2 rounded bg-gray-700 text-white hover:bg-gray-800 disabled:opacity-50 disabled:cursor-not-allowed" disabled>엑셀 다운로드</button>
+      <button id="stopBtn" class="px-4 py-2 rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed" disabled>중단</button>
+    </div>
+
+    <div id="progressWrap" class="hidden mb-4 p-4 bg-white rounded-lg shadow">
+      <div class="flex justify-between text-sm mb-1">
+        <span>진행상태</span>
+        <span id="progressText">0%</span>
+      </div>
+      <div class="w-full bg-gray-200 rounded-full h-3">
+        <div id="progressBar" class="bg-indigo-600 h-3 rounded-full transition-all duration-300" style="width:0%"></div>
+      </div>
+      <div id="counts" class="mt-2 text-xs text-gray-600"></div>
+    </div>
+
+    <div id="log" class="text-sm text-gray-700 whitespace-pre-wrap bg-white p-4 rounded-lg shadow min-h-[200px] max-h-[400px] overflow-y-auto font-mono"></div>
+  </div>
+
+<script>
+(() => {
+  // 서비스키 설정 (실제 키로 변경해주세요)
+  const SERVICE_KEY = 'B+bamCQHVnxHtdbLf3q7VVhWAGAihL5wMKtLcFZdQRMNqzNMFYkOuA+9AQ0V6/FHM7E1LzqQ3FypPmWW4zGlBw==';
+  
+  const $ = (id) => document.getElementById(id);
+  const fileInputEl = $('fileInput');
+  const batchSizeEl = $('batchSize');
+  const batchDelayEl = $('batchDelay');
+  const maxRetriesEl = $('maxRetries');
+  const startBtn = $('startBtn');
+  const downloadBtn = $('downloadBtn');
+  const stopBtn = $('stopBtn');
+  const progressWrap = $('progressWrap');
+  const progressBar = $('progressBar');
+  const progressText = $('progressText');
+  const countsEl = $('counts');
+  const logEl = $('log');
+
+  let workbook, sheetName, ws, dataAoA;
+  let isRunning = false;
+  let shouldStop = false;
+
+  function log(msg) { 
+    const timestamp = new Date().toLocaleTimeString();
+    logEl.textContent += `[${timestamp}] ${msg}\n`; 
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  
+  function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+  
+  function toDigits10(v){ 
+    return (v == null ? '' : String(v)).replace(/[^0-9]/g,''); 
+  }
+
+  function updateProgress(done, total, ok=0, skipped=0, failed=0) {
+    const pct = total ? Math.round((done/total)*100) : 0;
+    progressBar.style.width = pct + '%';
+    progressText.textContent = pct + '%';
+    countsEl.textContent = `총 ${total}건 | 처리 ${done}건 | 성공 ${ok}건 | 형식오류/스킵 ${skipped}건 | 실패 ${failed}건`;
+  }
+
+  fileInputEl.addEventListener('change', async (e) => {
+    logEl.textContent = '';
+    const file = e.target.files?.[0];
+    if (!file) return;
+    
+    try {
+      // XLSX 라이브러리 로드 확인
+      if (typeof XLSX === 'undefined') {
+        log('XLSX 라이브러리 로딩 실패. 페이지를 새로고침 후 다시 시도하세요.');
+        return;
+      }
+      
+      log('파일 로딩 중...');
+      const buf = await file.arrayBuffer();
+      workbook = XLSX.read(buf, { type: 'array' });
+      sheetName = workbook.SheetNames[0];
+      ws = workbook.Sheets[sheetName];
+      dataAoA = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false });
+
+      if (!dataAoA || dataAoA.length === 0) {
+        log('엑셀 시트가 비어 있습니다.');
+        return;
+      }
+
+      // 헤더 정비 (A:사업자번호, B:폐업자여부, C:폐업일자, D:에러/상세)
+      if (!dataAoA[0]) dataAoA[0] = [];
+      if (!dataAoA[0][0]) dataAoA[0][0] = '사업자번호';
+      dataAoA[0][1] = '폐업자여부';
+      dataAoA[0][2] = '폐업일자';
+      dataAoA[0][3] = '에러/상세';
+
+      log(`시트 "${sheetName}" 로드 완료. 총 ${dataAoA.length - 1}건의 사업자번호 발견.`);
+      
+      // 유효한 사업자번호 개수 체크
+      let validCount = 0;
+      for (let i = 1; i < dataAoA.length; i++) {
+        const bn = toDigits10(dataAoA[i]?.[0]);
+        if (bn && bn.length === 10) validCount++;
+      }
+      log(`유효한 사업자번호: ${validCount}건`);
+      
+    } catch (err) {
+      log(`파일 로드 오류: ${err.message}`);
+    }
+  });
+
+  async function callApiWithRetry(serviceKey, bnList, maxRetries) {
+    const url = `https://api.odcloud.kr/api/nts-businessman/v1/status?serviceKey=${encodeURIComponent(serviceKey)}`;
+    const body = JSON.stringify({ b_no: bnList });
+    let attempt = 0, lastErr;
+
+    while (attempt <= maxRetries) {
+      try {
+        log(`API 호출 시도 ${attempt + 1}/${maxRetries + 1} - 사업자번호 ${bnList.length}건`);
+        
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'accept': 'application/json',
+            'content-type': 'application/json'
+          },
+          body
+        });
+        
+        if (!res.ok) {
+          const errorText = await res.text();
+          throw new Error(`HTTP ${res.status}: ${errorText}`);
+        }
+        
+        const result = await res.json();
+        log(`API 응답 성공 - 결과 ${result?.data?.length || 0}건`);
+        return result;
+        
+      } catch (err) {
+        lastErr = err;
+        log(`API 호출 실패 (시도 ${attempt + 1}): ${err.message}`);
+        
+        if (attempt === maxRetries) break;
+        
+        const backoff = Math.min(2000 * Math.pow(2, attempt), 10000);
+        log(`${backoff}ms 후 재시도...`);
+        await sleep(backoff);
+        attempt++;
+      }
+    }
+    throw lastErr;
+  }
+
+  function judgeClosed(item) {
+    const stt = (item?.b_stt || '').trim();
+    const sttCd = (item?.b_stt_cd || '').trim();
+    
+    if (sttCd === '03' || /폐업/.test(stt)) return '폐업';
+    if (sttCd === '01' || /계속사업/.test(stt)) return '계속사업';
+    if (!stt && !sttCd) return '미등록/오류';
+    return stt || '알수없음';
+  }
+
+  function formatCloseDate(item) {
+    // 폐업일자 필드들 확인 (API 응답에 따라 다를 수 있음)
+    const closeDateFields = [
+      item?.end_dt,
+      item?.close_dt, 
+      item?.b_end_dt,
+      item?.closeDate,
+      item?.endDate
+    ];
+    
+    for (const dateField of closeDateFields) {
+      if (dateField) {
+        const dateStr = String(dateField).trim();
+        // YYYYMMDD 형태를 YYYY-MM-DD로 변환
+        if (/^\d{8}$/.test(dateStr)) {
+          return `${dateStr.substr(0,4)}-${dateStr.substr(4,2)}-${dateStr.substr(6,2)}`;
+        }
+        // 이미 YYYY-MM-DD 형태면 그대로 반환
+        if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+          return dateStr;
+        }
+        // 다른 형태의 날짜면 원본 반환
+        if (dateStr.length > 0) {
+          return dateStr;
+        }
+      }
+    }
+    return ''; // 폐업일자 정보 없음
+  }
+
+  stopBtn.addEventListener('click', () => {
+    shouldStop = true;
+    log('중단 요청됨. 현재 배치 완료 후 중단됩니다.');
+  });
+
+  startBtn.addEventListener('click', async () => {
+    if (isRunning) return;
+    
+    logEl.textContent = '';
+    downloadBtn.disabled = true;
+    shouldStop = false;
+    isRunning = true;
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+
+    try {
+      if (!workbook || !dataAoA) { 
+        log('엑셀 파일을 먼저 선택하세요.'); 
+        return; 
+      }
+      
+      if (!SERVICE_KEY || SERVICE_KEY === 'your-decoded-service-key-here') {
+        log('서비스키가 소스코드에 설정되지 않았습니다. 개발자에게 문의하세요.');
+        return;
+      }
+
+      const totalRows = dataAoA.length - 1;
+      if (totalRows <= 0) { 
+        log('처리할 데이터가 없습니다.'); 
+        return; 
+      }
+
+      const BATCH_SIZE = Math.min(Math.max(parseInt(batchSizeEl.value||'100',10)||100,1),100);
+      const BATCH_DELAY = Math.max(parseInt(batchDelayEl.value||'1000',10)||1000,0);
+      const MAX_RETRIES = Math.max(parseInt(maxRetriesEl.value||'3',10)||3,0);
+
+      log(`배치 크기: ${BATCH_SIZE}, 지연시간: ${BATCH_DELAY}ms, 최대재시도: ${MAX_RETRIES}`);
+      log(`서비스키: ${SERVICE_KEY.substring(0, 10)}... (${SERVICE_KEY.length}자)`);
+      log('검사를 시작합니다...');
+
+      progressWrap.classList.remove('hidden');
+      let done=0, ok=0, skipped=0, failed=0;
+      updateProgress(done, totalRows, ok, skipped, failed);
+
+      // 배치 처리
+      for (let i = 1; i < dataAoA.length && !shouldStop; i += BATCH_SIZE) {
+        const batchEnd = Math.min(i + BATCH_SIZE, dataAoA.length);
+        const currentBatch = [];
+        const batchIndices = [];
+
+        // 현재 배치의 유효한 사업자번호만 수집
+        for (let j = i; j < batchEnd; j++) {
+          const bn = toDigits10(dataAoA[j]?.[0]);
+          if (bn && bn.length === 10) {
+            currentBatch.push(bn);
+            batchIndices.push(j);
+          } else {
+            // 형식 오류
+            dataAoA[j][1] = '형식오류';
+            dataAoA[j][2] = '';
+            dataAoA[j][3] = bn ? `잘못된 길이: ${bn.length}자리` : '사업자번호 없음';
+            skipped++;
+            done++;
+          }
+        }
+
+        if (currentBatch.length > 0) {
+          try {
+            const apiResult = await callApiWithRetry(SERVICE_KEY, currentBatch, MAX_RETRIES);
+            const resultData = apiResult?.data || [];
+
+            // 결과 매핑
+            currentBatch.forEach((bn, idx) => {
+              const rowIdx = batchIndices[idx];
+              const item = resultData.find(d => toDigits10(d.b_no) === bn);
+              
+              if (item) {
+                const closureStatus = judgeClosed(item);
+                const closeDate = formatCloseDate(item);
+                
+                dataAoA[rowIdx][1] = closureStatus;
+                dataAoA[rowIdx][2] = closeDate;
+                dataAoA[rowIdx][3] = `상태코드: ${item.b_stt_cd || ''}, 상태: ${item.b_stt || ''}`;
+                ok++;
+              } else {
+                dataAoA[rowIdx][1] = '조회실패';
+                dataAoA[rowIdx][2] = '';
+                dataAoA[rowIdx][3] = 'API 응답에서 해당 사업자번호를 찾을 수 없음';
+                failed++;
+              }
+              done++;
+            });
+
+          } catch (err) {
+            log(`배치 처리 실패: ${err.message}`);
+            // 배치 전체를 실패로 처리
+            currentBatch.forEach((bn, idx) => {
+              const rowIdx = batchIndices[idx];
+              dataAoA[rowIdx][1] = 'API오류';
+              dataAoA[rowIdx][2] = '';
+              dataAoA[rowIdx][3] = err.message;
+              failed++;
+              done++;
+            });
+          }
+        }
+
+        updateProgress(done, totalRows, ok, skipped, failed);
+
+        // 다음 배치 전에 지연
+        if (i + BATCH_SIZE < dataAoA.length && !shouldStop && BATCH_DELAY > 0) {
+          log(`${BATCH_DELAY}ms 대기 중...`);
+          await sleep(BATCH_DELAY);
+        }
+      }
+
+      if (shouldStop) {
+        log('사용자에 의해 중단되었습니다.');
+      } else {
+        log('모든 처리가 완료되었습니다.');
+      }
+      
+      downloadBtn.disabled = false;
+
+    } catch (err) {
+      log(`처리 중 오류 발생: ${err.message}`);
+    } finally {
+      isRunning = false;
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+  });
+
+  downloadBtn.addEventListener('click', () => {
+    if (!workbook || !dataAoA) return;
+
+    try {
+      // XLSX 라이브러리 로드 확인
+      if (typeof XLSX === 'undefined') {
+        log('XLSX 라이브러리 로딩 실패. 페이지를 새로고침 후 다시 시도하세요.');
+        return;
+      }
+      
+      // 기존 워크시트 업데이트
+      const newWs = XLSX.utils.aoa_to_sheet(dataAoA);
+      workbook.Sheets[sheetName] = newWs;
+
+      // 파일 다운로드
+      const timestamp = new Date().toISOString().slice(0, 19).replace(/[:-]/g, '');
+      const filename = `폐업자조회결과_${timestamp}.xlsx`;
+      XLSX.writeFile(workbook, filename);
+      
+      log(`결과 파일 다운로드: ${filename}`);
+    } catch (err) {
+      log(`다운로드 오류: ${err.message}`);
+    }
+  });
+})();
+</script>
+</body>
+</html>
